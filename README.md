@@ -28,7 +28,7 @@ flowchart LR
   F -- "bzn=DE-LU, one day" --> E["Energy-Charts API<br/>(Fraunhofer ISE)"]
 ```
 
-1. The page works out tomorrow's date in Berlin time and asks `/api/prices` for it; when that day has no prices yet, it asks for today.
+1. The page works out tomorrow's date in Berlin time and asks `/api/prices` for it; when that day has no prices yet, or cannot be loaded even after one retry, it asks for today.
 2. The Pages Function accepts only a `date` (yesterday to the day after tomorrow), queries Energy-Charts for `DE-LU`, validates the response and caches it at the edge. If the API fails or rate-limits, the last good copy is served instead.
 3. In the browser, the 15-minute prices are averaged into hours, and a pure function finds the run of N consecutive hours with the lowest mean price.
 

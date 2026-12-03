@@ -11,29 +11,40 @@ function day(date: string, start: number | null) {
   return { date, unixSeconds, priceEurPerMwh: unixSeconds.map(() => 100) };
 }
 
-/** Answers /api/prices from a date → response map and records the dates asked for. */
-function stubApi(responses: Record<string, () => Response>): string[] {
+const BUSY = { error: 'The price source is busy right now. Please try again in a minute.' };
+
+/**
+ * Answers /api/prices from a date → responder map and records the dates asked for. A responder
+ * gets the attempt number for its date (1 for the first request), so retries can differ.
+ */
+function stubApi(responses: Record<string, (attempt: number) => Response>): string[] {
   const asked: string[] = [];
   vi.stubGlobal('fetch', (input: string) => {
     const date = new URL(input, 'http://localhost').searchParams.get('date') ?? '';
     asked.push(date);
     const respond = responses[date];
+    const attempt = asked.filter((d) => d === date).length;
     return Promise.resolve(
-      respond ? respond() : Response.json({ error: 'unexpected' }, { status: 500 }),
+      respond ? respond(attempt) : Response.json({ error: 'unexpected' }, { status: 500 }),
     );
   });
   return asked;
 }
 
+const busy = () => Response.json(BUSY, { status: 503 });
+
 afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+// The retry delay is 0 in tests; the real delay is a plain timeout.
+const load = () => loadDay(NOW, 0);
+
 describe('loadDay', () => {
   it('shows tomorrow when it is published, without asking for today', async () => {
     const asked = stubApi({ '2026-11-28': () => Response.json(day('2026-11-28', TOMORROW_START)) });
-    const result = await loadDay(NOW);
-    expect(result).toMatchObject({ kind: 'ok', date: '2026-11-28', isFallback: false });
+    const result = await load();
+    expect(result).toMatchObject({ kind: 'ok', date: '2026-11-28', fallback: null });
     expect(result.kind === 'ok' && result.hours).toEqual([{ start: TOMORROW_START, ctPerKwh: 10 }]);
     expect(asked).toEqual(['2026-11-28']);
   });
@@ -43,7 +54,7 @@ describe('loadDay', () => {
       '2026-11-28': () => Response.json(day('2026-11-28', null)),
       '2026-11-27': () => Response.json(day('2026-11-27', TODAY_START)),
     });
-    expect(await loadDay(NOW)).toMatchObject({ kind: 'ok', date: '2026-11-27', isFallback: true });
+    expect(await load()).toMatchObject({ kind: 'ok', date: '2026-11-27', fallback: 'unpublished' });
   });
 
   it('is empty when neither day has prices', async () => {
@@ -51,34 +62,85 @@ describe('loadDay', () => {
       '2026-11-28': () => Response.json(day('2026-11-28', null)),
       '2026-11-27': () => Response.json(day('2026-11-27', null)),
     });
-    expect(await loadDay(NOW)).toEqual({ kind: 'empty', date: '2026-11-27' });
+    expect(await load()).toEqual({ kind: 'empty', date: '2026-11-27' });
   });
 
-  it('reports a server error with its message instead of falling back', async () => {
+  it('retries a server error once and shows tomorrow when the retry succeeds', async () => {
     const asked = stubApi({
-      '2026-11-28': () =>
-        Response.json({ error: 'The price source answered 429.' }, { status: 502 }),
+      '2026-11-28': (attempt) =>
+        attempt === 1 ? busy() : Response.json(day('2026-11-28', TOMORROW_START)),
     });
-    expect(await loadDay(NOW)).toEqual({
-      kind: 'error',
-      message: 'Prices could not be loaded (502). The price source answered 429.',
-    });
-    expect(asked).toEqual(['2026-11-28']);
+    expect(await load()).toMatchObject({ kind: 'ok', date: '2026-11-28', fallback: null });
+    expect(asked).toEqual(['2026-11-28', '2026-11-28']);
   });
 
-  it('reports a network failure', async () => {
-    vi.stubGlobal('fetch', () => Promise.reject(new TypeError('Failed to fetch')));
-    expect(await loadDay(NOW)).toMatchObject({
+  it('shows today when tomorrow still fails after the retry', async () => {
+    const asked = stubApi({
+      '2026-11-28': busy,
+      '2026-11-27': () => Response.json(day('2026-11-27', TODAY_START)),
+    });
+    expect(await load()).toMatchObject({ kind: 'ok', date: '2026-11-27', fallback: 'unavailable' });
+    expect(asked).toEqual(['2026-11-28', '2026-11-28', '2026-11-27']);
+  });
+
+  it('does not retry a client error, but still falls back to today', async () => {
+    const asked = stubApi({
+      '2026-11-28': () => Response.json({ error: 'Bad date.' }, { status: 400 }),
+      '2026-11-27': () => Response.json(day('2026-11-27', TODAY_START)),
+    });
+    expect(await load()).toMatchObject({ kind: 'ok', fallback: 'unavailable' });
+    expect(asked).toEqual(['2026-11-28', '2026-11-27']);
+  });
+
+  it('reports the server error when both days fail', async () => {
+    const asked = stubApi({ '2026-11-28': busy, '2026-11-27': busy });
+    expect(await load()).toEqual({
+      kind: 'error',
+      message: `Prices could not be loaded (503). ${BUSY.error}`,
+    });
+    expect(asked).toEqual(['2026-11-28', '2026-11-28', '2026-11-27', '2026-11-27']);
+  });
+
+  it("reports tomorrow's error, not 'nothing published', when today is empty", async () => {
+    stubApi({
+      '2026-11-28': busy,
+      '2026-11-27': () => Response.json(day('2026-11-27', null)),
+    });
+    expect(await load()).toMatchObject({ kind: 'error', message: expect.stringContaining('503') });
+  });
+
+  it('retries a network failure and reports it when it persists', async () => {
+    let calls = 0;
+    vi.stubGlobal('fetch', () => {
+      calls += 1;
+      return Promise.reject(new TypeError('Failed to fetch'));
+    });
+    expect(await load()).toMatchObject({
       kind: 'error',
       message: expect.stringContaining('could not be reached'),
     });
+    expect(calls).toBe(4);
   });
 
-  it('reports a malformed response', async () => {
-    stubApi({ '2026-11-28': () => Response.json({ unixSeconds: [1, 2], priceEurPerMwh: [3] }) });
-    expect(await loadDay(NOW)).toMatchObject({
+  it('does not retry a timeout', async () => {
+    let calls = 0;
+    vi.stubGlobal('fetch', () => {
+      calls += 1;
+      return Promise.reject(new DOMException('The operation timed out.', 'TimeoutError'));
+    });
+    expect(await load()).toMatchObject({ kind: 'error' });
+    expect(calls).toBe(2);
+  });
+
+  it('reports a malformed response without retrying it', async () => {
+    const asked = stubApi({
+      '2026-11-28': () => Response.json({ unixSeconds: [1, 2], priceEurPerMwh: [3] }),
+      '2026-11-27': () => Response.json({ unixSeconds: [1, 2], priceEurPerMwh: [3] }),
+    });
+    expect(await load()).toMatchObject({
       kind: 'error',
       message: expect.stringContaining('unexpected format'),
     });
+    expect(asked).toEqual(['2026-11-28', '2026-11-27']);
   });
 });
