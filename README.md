@@ -24,12 +24,12 @@ Pick how long a flexible load runs, such as a heat pump buffer, EV charging or a
 
 ```mermaid
 flowchart LR
-  B["Browser<br/>(Vite + TypeScript)"] -- "GET /api/prices?date=…" --> F["Cloudflare Pages Function<br/>validates, caches 15 min"]
+  B["Browser<br/>(Vite + TypeScript)"] -- "GET /api/prices?date=…" --> F["Cloudflare Pages Function<br/>validates, caches at the edge"]
   F -- "bzn=DE-LU, one day" --> E["Energy-Charts API<br/>(Fraunhofer ISE)"]
 ```
 
 1. The page works out tomorrow's date in Berlin time and asks `/api/prices` for it; when that day has no prices yet, it asks for today.
-2. The Pages Function accepts only a `date` (yesterday to the day after tomorrow), queries Energy-Charts for `DE-LU`, validates the response and caches it at the edge.
+2. The Pages Function accepts only a `date` (yesterday to the day after tomorrow), queries Energy-Charts for `DE-LU`, validates the response and caches it at the edge. If the API fails or rate-limits, the last good copy is served instead.
 3. In the browser, the 15-minute prices are averaged into hours, and a pure function finds the run of N consecutive hours with the lowest mean price.
 
 The domain logic in [`src/lib/`](src/lib) has no DOM, network or clock access, so it is fully unit-tested: windows never span gaps in the data, ties go to the earliest window, and DST days with 23 or 25 hours are covered.
@@ -40,7 +40,7 @@ The domain logic in [`src/lib/`](src/lib) has no DOM, network or clock access, s
 |---|---|
 | **15-minute prices are averaged to hours** | Since October 2025 the day-ahead market (and Energy-Charts) uses 15-minute periods. The brief asks for hourly prices, and hours keep the chart readable. |
 | **A Pages Function proxies the API** | Energy-Charts does not allow cross-origin requests from browsers. |
-| **Responses are cached for 15 minutes** | The API rate-limits after a few quick requests. With the edge cache, each Cloudflare location asks upstream at most once per day and quarter of an hour. |
+| **Published days are cached for a day, with a stale fallback** | The API rate-limits after a few quick requests, and the Cloudflare addresses a Function fetches from are shared with other sites. Day-ahead prices do not change once published, so a day with prices stays fresh for 24 hours (a day without prices for 5 minutes, so tomorrow shows up soon after publication). The edge keeps each copy for four days and serves it when the API fails; with no copy, a rate limit is answered with `503` and `Retry-After`. |
 | **The proxy is closed** | It takes only a validated date in a four-day range and fixes the bidding zone, so it cannot be used as an open proxy or to drain the rate limit. |
 | **Strict security headers** | A Content-Security-Policy that allows only the site's own files (no inline scripts, no third parties), plus HSTS, `nosniff`, a strict referrer policy and immutable caching for hashed assets ([`public/_headers`](public/_headers)). |
 | **Plain SVG instead of a chart library** | One bar chart with a highlight does not need a dependency; the SVG is sized in CSS pixels, so labels stay legible on phones. |
