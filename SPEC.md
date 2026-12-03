@@ -21,7 +21,7 @@ Success: a visitor sees the day's price curve and gets the cheapest window for t
 - **Trigger:** the visitor opens the page.
 - **Steps:** the page shows a loading state, fetches the prices of tomorrow (Berlin date) through `/api/prices`, and falls back to today when tomorrow has no data (§4.1). It renders the chart with the cheapest window for the default duration of 3 hours highlighted, and the summary line (§4.5).
 - **Result:** chart, highlighted window, summary line, and a label saying which day is shown.
-- **Edge cases:** the request fails or the response is invalid → an error state with a retry button; neither day has data → an empty state that says so.
+- **Edge cases:** a network error or a server error (`5xx`) is retried once after 2 seconds; when tomorrow still cannot be loaded, today's prices are shown with a note (§4.1); when today fails too, or the response is invalid → an error state with a retry button; neither day has data → an empty state that says so.
 
 ### 3.2 Change the duration
 - **Trigger:** the visitor picks another duration (1–6 hours).
@@ -30,7 +30,7 @@ Success: a visitor sees the day's price curve and gets the cheapest window for t
 - **Edge cases:** the duration is longer than the hours with data → no highlight, and the summary says no window of that length fits (§4.4).
 
 ## 4. Business Rules
-1. **Day shown:** the app shows tomorrow's prices (Berlin date) when the API returns at least one price for that day; otherwise today's, with a visible note that tomorrow's prices are not published yet. Day boundaries follow `Europe/Berlin`, so a DST day has 23 or 25 hours.
+1. **Day shown:** the app shows tomorrow's prices (Berlin date) when the API returns at least one price for that day; otherwise today's, with a visible note that tomorrow's prices are not published yet, or could not be loaded. Day boundaries follow `Europe/Berlin`, so a DST day has 23 or 25 hours.
 2. **Hourly prices:** the API delivers 15-minute prices in EUR/MWh. The price of an hour is the mean of the quarter-hour prices available in that hour; an hour without any price is left out. Display unit is ct/kWh (EUR/MWh ÷ 10), shown with one decimal.
 3. **Cheapest window:** for a duration of N whole hours (1 ≤ N ≤ 6, default 3), the window is the run of N consecutive hours with the lowest mean price. Hours are consecutive only when they follow each other without a gap. On a tie, the earliest window wins. Negative prices are valid and count as they are.
 4. **No fitting window:** when no run of N consecutive hours exists (including N longer than the data), there is no window; the UI says so instead of showing a partial one.

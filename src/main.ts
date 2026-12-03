@@ -61,6 +61,12 @@ function update(): void {
   });
 }
 
+const FALLBACK_NOTES = {
+  none: '',
+  unpublished: "Tomorrow's prices are not published yet, so today's are shown.",
+  unavailable: "Tomorrow's prices could not be loaded right now, so today's are shown.",
+} as const;
+
 function render(result: DayResult): void {
   hours = [];
   switch (result.kind) {
@@ -76,11 +82,9 @@ function render(result: DayResult): void {
       return;
     case 'ok': {
       hours = result.hours;
-      const which = result.isFallback ? 'Today' : 'Tomorrow';
+      const which = result.fallback === null ? 'Tomorrow' : 'Today';
       dayLabel.textContent = `${which} · ${formatDay(result.date)}`;
-      dayNote.textContent = result.isFallback
-        ? "Tomorrow's prices are not published yet, so today's are shown."
-        : '';
+      dayNote.textContent = FALLBACK_NOTES[result.fallback ?? 'none'];
       show('ok');
       update();
       return;
