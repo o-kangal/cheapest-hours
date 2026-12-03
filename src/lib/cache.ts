@@ -35,3 +35,30 @@ export function remainingFreshSeconds(
   const ageSeconds = Math.max(0, (nowMs - storedAtMs) / 1000);
   return Math.max(0, Math.floor(lifetimeSeconds - ageSeconds));
 }
+
+/** When a stored copy was made and how long it stays fresh: kept beside the body in both stores. */
+export interface StoredMeta {
+  readonly storedAtMs: number;
+  readonly freshSeconds: number;
+}
+
+/**
+ * Validates the metadata of a stored copy. Copies written by an older deploy, or damaged ones,
+ * yield null and are ignored.
+ */
+export function parseStoredMeta(value: unknown): StoredMeta | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const { storedAtMs, freshSeconds: lifetime } = value as Record<string, unknown>;
+  if (typeof storedAtMs !== 'number' || !Number.isFinite(storedAtMs)) return null;
+  if (typeof lifetime !== 'number' || !Number.isFinite(lifetime) || lifetime <= 0) return null;
+  return { storedAtMs, freshSeconds: lifetime };
+}
+
+/** The most recently stored of the given copies, or null when there is none. */
+export function newest<T extends StoredMeta>(...copies: readonly (T | null)[]): T | null {
+  let found: T | null = null;
+  for (const copy of copies) {
+    if (copy && (found === null || copy.storedAtMs > found.storedAtMs)) found = copy;
+  }
+  return found;
+}
