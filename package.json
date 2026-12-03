@@ -11,7 +11,7 @@
   },
   "scripts": {
     "dev": "vite",
-    "dev:full": "vite build && wrangler pages dev dist",
+    "dev:full": "vite build && wrangler pages dev dist --kv PRICES",
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc -p . && tsc -p functions",

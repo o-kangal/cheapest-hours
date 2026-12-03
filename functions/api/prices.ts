@@ -1,15 +1,24 @@
 // GET /api/prices?date=YYYY-MM-DD → one Berlin day of DE-LU day-ahead prices (SPEC §4.7).
 // Energy-Charts does not allow cross-origin requests from browsers, so the page asks this
 // function instead. It rate-limits quickly, and the Cloudflare addresses we fetch from are shared
-// with other sites, so responses are cached at the edge and a stale copy covers upstream failures.
+// with other sites, so copies are kept in two places: the edge cache of each location (fast, but
+// local to it) and Workers KV (shared by every location). A stale copy covers upstream failures.
 import {
   KEEP_SECONDS,
   RETRY_AFTER_SECONDS,
   STALE_SERVE_SECONDS,
+  type StoredMeta,
   freshSeconds,
+  newest,
+  parseStoredMeta,
   remainingFreshSeconds,
 } from '../../src/lib/cache';
 import { isServedDate, parseDateParam, parseUpstream } from '../../src/lib/upstream';
+
+interface Env {
+  /** Days with prices, keyed `prices:<date>`; bound in the Pages project settings (docs/deploy.md). */
+  readonly PRICES: KVNamespace;
+}
 
 const UPSTREAM = 'https://api.energy-charts.info/price';
 
@@ -44,28 +53,54 @@ function withHeaders(
   });
 }
 
-interface CachedDay {
+interface StoredDay extends StoredMeta {
   readonly body: string;
-  readonly storedAtMs: number;
-  readonly freshSeconds: number;
 }
 
-async function readCached(cacheKey: Request): Promise<CachedDay | null> {
+async function readCached(cacheKey: Request): Promise<StoredDay | null> {
   const cached = await caches.default.match(cacheKey);
   if (!cached) return null;
-  const storedAtMs = Number(cached.headers.get(STORED_AT));
-  const lifetime = Number(cached.headers.get(FRESH_SECONDS));
-  // A copy without our headers (stored by an older deploy) is ignored.
-  if (!Number.isFinite(storedAtMs) || !Number.isFinite(lifetime) || lifetime <= 0) return null;
-  return { body: await cached.text(), storedAtMs, freshSeconds: lifetime };
+  const meta = parseStoredMeta({
+    storedAtMs: Number(cached.headers.get(STORED_AT)),
+    freshSeconds: Number(cached.headers.get(FRESH_SECONDS)),
+  });
+  return meta && { ...meta, body: await cached.text() };
+}
+
+function writeCached(context: EventContext<Env, string, unknown>, key: Request, day: StoredDay) {
+  const stored = withHeaders(day.body, 200, KEEP_SECONDS, {
+    [STORED_AT]: String(day.storedAtMs),
+    [FRESH_SECONDS]: String(day.freshSeconds),
+  });
+  context.waitUntil(caches.default.put(key, stored));
+}
+
+/** KV is a second line: when it fails, the proxy carries on as if it held nothing. */
+async function readStored(env: Env, key: string): Promise<StoredDay | null> {
+  try {
+    const { value, metadata } = await env.PRICES.getWithMetadata(key);
+    const meta = parseStoredMeta(metadata);
+    return value !== null && meta ? { ...meta, body: value } : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStored(context: EventContext<Env, string, unknown>, key: string, day: StoredDay) {
+  const metadata: StoredMeta = { storedAtMs: day.storedAtMs, freshSeconds: day.freshSeconds };
+  const write = async () => {
+    await context.env.PRICES.put(key, day.body, { expirationTtl: KEEP_SECONDS, metadata });
+  };
+  // Async, so a missing binding rejects here instead of throwing out of the handler.
+  context.waitUntil(write().catch(() => undefined));
 }
 
 /** The upstream could not deliver: serve the last good copy if there is one, else an error. */
-function upstreamFailed(stale: CachedDay | null, error: Response): Response {
+function upstreamFailed(stale: StoredDay | null, error: Response): Response {
   return stale ? withHeaders(stale.body, 200, STALE_SERVE_SECONDS) : error;
 }
 
-async function handleGet(context: EventContext<unknown, string, unknown>): Promise<Response> {
+async function handleGet(context: EventContext<Env, string, unknown>): Promise<Response> {
   const url = new URL(context.request.url);
   const date = parseDateParam(url.searchParams);
   if (date === null) {
@@ -76,13 +111,22 @@ async function handleGet(context: EventContext<unknown, string, unknown>): Promi
     return json({ error: 'Only dates from yesterday to the day after tomorrow are served.' }, 400);
   }
 
-  // The key is rebuilt from the validated date, so equivalent requests share one cache entry.
+  // Both keys are rebuilt from the validated date, so equivalent requests share one entry.
   const cacheKey = new Request(`${url.origin}/api/prices?date=${date}`);
+  const storeKey = `prices:${date}`;
+  const remaining = (day: StoredDay) =>
+    remainingFreshSeconds(day.storedAtMs, day.freshSeconds, nowMs);
+
   const cached = await readCached(cacheKey);
-  if (cached) {
-    const remaining = remainingFreshSeconds(cached.storedAtMs, cached.freshSeconds, nowMs);
-    if (remaining > 0) return withHeaders(cached.body, 200, remaining);
+  if (cached && remaining(cached) > 0) return withHeaders(cached.body, 200, remaining(cached));
+
+  // Another location may already have fetched the day; KV saves this one an upstream request.
+  const stored = await readStored(context.env, storeKey);
+  if (stored && remaining(stored) > 0) {
+    writeCached(context, cacheKey, stored);
+    return withHeaders(stored.body, 200, remaining(stored));
   }
+  const stale = newest(cached, stored);
 
   // Only the validated date goes into the upstream URL; the bidding zone is fixed.
   const query = new URLSearchParams({ bzn: 'DE-LU', start: date, end: date });
@@ -92,7 +136,7 @@ async function handleGet(context: EventContext<unknown, string, unknown>): Promi
   try {
     upstream = await fetch(upstreamUrl, { headers: { Accept: 'application/json' } });
   } catch {
-    return upstreamFailed(cached, json({ error: 'The price source is unreachable.' }, 502));
+    return upstreamFailed(stale, json({ error: 'The price source is unreachable.' }, 502));
   }
 
   let upstreamBody: unknown;
@@ -103,14 +147,14 @@ async function handleGet(context: EventContext<unknown, string, unknown>): Promi
     upstreamBody = await upstream.json().catch(() => null);
   } else if (upstream.status === 429) {
     return upstreamFailed(
-      cached,
+      stale,
       json({ error: 'The price source is busy right now. Please try again in a minute.' }, 503, 0, {
         'Retry-After': String(RETRY_AFTER_SECONDS),
       }),
     );
   } else {
     return upstreamFailed(
-      cached,
+      stale,
       json({ error: `The price source answered ${upstream.status}.` }, 502),
     );
   }
@@ -118,23 +162,24 @@ async function handleGet(context: EventContext<unknown, string, unknown>): Promi
   const points = parseUpstream(upstreamBody);
   if (points === null) {
     return upstreamFailed(
-      cached,
+      stale,
       json({ error: 'The price source sent an unexpected response.' }, 502),
     );
   }
 
-  const body = JSON.stringify({
-    date,
-    unixSeconds: points.map((p) => p.start),
-    priceEurPerMwh: points.map((p) => p.eurPerMwh),
-  });
-  const lifetime = freshSeconds(points.length > 0);
-  const stored = withHeaders(body, 200, KEEP_SECONDS, {
-    [STORED_AT]: String(nowMs),
-    [FRESH_SECONDS]: String(lifetime),
-  });
-  context.waitUntil(caches.default.put(cacheKey, stored));
-  return withHeaders(body, 200, lifetime);
+  const day: StoredDay = {
+    body: JSON.stringify({
+      date,
+      unixSeconds: points.map((p) => p.start),
+      priceEurPerMwh: points.map((p) => p.eurPerMwh),
+    }),
+    storedAtMs: nowMs,
+    freshSeconds: freshSeconds(points.length > 0),
+  };
+  writeCached(context, cacheKey, day);
+  // An unpublished day changes within minutes, so only days with prices are worth sharing.
+  if (points.length > 0) writeStored(context, storeKey, day);
+  return withHeaders(day.body, 200, day.freshSeconds);
 }
 
 /**
@@ -142,7 +187,7 @@ async function handleGet(context: EventContext<unknown, string, unknown>): Promi
  * and anything else is refused with 405. With only a GET handler, Pages answered HEAD with the
  * HTML page.
  */
-export const onRequest: PagesFunction = async (context) => {
+export const onRequest: PagesFunction<Env> = async (context) => {
   const { method } = context.request;
   if (method === 'GET') return handleGet(context);
   if (method === 'HEAD') {
